@@ -1,18 +1,19 @@
 from flags import flag, process_flags, program_flags
-from random import random
+import random
 import pygame
 
-MINIMUM_PATH_LENGTH = 30
+MINIMUM_PATH_LENGTH = 100
+ALLOW_ORPHANS = False
 
 PROBABILITIES = [
-    ("Forward", 5),
+    ("Forward", 10),
     ("Left", 2),
-    ("Right", 2),
-    ("Tee Right", 0.1),
-    ("Tee Left", 0.1),
-    ("Tee", 0.1),
-    ("Cross", 0.1),
-    ("Dead", 0)
+    ("Right", 1),
+    ("Tee Right", 1),
+    ("Tee Left", 1),
+    ("Tee", 1),
+    ("Cross", 1),
+    ("Dead", 1)
 ]
 
 class MazeCell:
@@ -27,7 +28,7 @@ class MazeCell:
     def __str__(self):
         match self.type:
             case "Wall":
-                return "#"#str(self.wall_ref.id % 10)
+                return "#"
             case "Hall":
                 return " "
             case "Start":
@@ -93,7 +94,7 @@ def create_choice_priorities():
     remaining_choices = PROBABILITIES[:]
     for _ in range(8):
         spread = sum([choice[1] for choice in remaining_choices])
-        pick = random() * spread
+        pick = random.random() * spread
         pointer = 0
         choice = remaining_choices[pointer]
         sum_choices = choice[1]
@@ -344,7 +345,7 @@ def get_rotation(center, edge):
     raise Exception("Unable to determine required rotation of edge")
 
 @flag("-g", [int, int])
-def generate(width, height):
+def generate(width, height, should_print = True):
     """
     This callback function will generate a maze with a specified width and height.
     The minimum width is 3 and the minimum height is 5.
@@ -353,6 +354,7 @@ def generate(width, height):
     Args:
         width: The width of the maze.
         height: The height of the maze.
+        should_print: Wether or not the maze should be printed to console. (Always true when running program from command line)
     """
 
     width = max(3, width - ((width % 2) - 1))
@@ -580,30 +582,112 @@ def generate(width, height):
                     growing_halls.append((next_x, next_y, rotation))
                 case _:
                     raise Exception("No matching continuation was found.")
-        
-    print_maze(maze_state)
+
+    if ALLOW_ORPHANS == False:
+        master_walls = [
+            maze_state[0][1].wall_ref.id,
+            maze_state[0][0].wall_ref.id
+        ]
+
+        for x in [x*2 + 2 for x in range((len(maze_state) - 3) // 2)]:
+            for y in  [y*2 + 2 for y in range((len(maze_state[0]) - 3) // 2)]:
+
+                cell = maze_state[x][y]
+                if cell.wall_ref.id not in master_walls:
+                    options = [
+                        (maze_state[x + 1][y], maze_state[x + 2][y]),
+                        (maze_state[x - 1][y], maze_state[x - 2][y]),
+                        (maze_state[x][y + 1], maze_state[x][y + 2]),
+                        (maze_state[x][y - 1], maze_state[x][y - 2])
+                    ]
+                    options = [option for option in options if option[1].wall_ref in master_walls]
+                    connector = random.choice(options)
+                    connector[0].type = "Wall"
+                    if connector[0].wall_ref == None:
+                        connector[0].wall_ref = MazeWall(connector[0].coord)
+                    connector[0].wall_ref.merge(connector[1].wall_ref, maze_state)
+                    cell.wall_ref.merge(connector[0].wall_ref, maze_state)
+
+    if should_print:    
+        print_maze(maze_state)
+
     return maze_state
 
-if __name__ == "__main__":
-    process_flags()
+def trace_solution(maze, caller = (0, 1), feeler = (1, 1)):
+    """ Given a maze, this function will trace a valid solution through the maze using a recursive backtrace algorithm.
+    Args:
+        maze: The maze to solve
+    """
+    feeler_cell = maze[feeler[0]][feeler[1]]
+    caller_cell = maze[caller[0]][caller[1]]
 
-    width = (1920//10) * 2 + 1
-    height = (1080//10) * 2 + 1
+    if feeler_cell.type == "End":
+        caller_cell.type = "Trace"
+        feeler_cell.type = "Trace"
+        return True
 
-    wall_width = 6
-    hall_width = 4
+    rotation = get_rotation(caller, feeler)
+    window = get_window(feeler[0], feeler[1], maze)
+    window = rotate_window(window, rotation)
+
+    continuations = []
+    if window[0][1].type == "Hall":
+        continuations.append("Left")
+    if window[1][0].type == "Hall":
+        continuations.append("Forward")
+    if window[2][1].type == "Hall":
+        continuations.append("Right")
+
+    for continuation in continuations:
+        match continuation:
+            case "Forward":
+                next_x = window[1][0].coord[0] - (window[1][1].coord[0] - window[1][0].coord[0])
+                next_y = window[1][0].coord[1] - (window[1][1].coord[1] - window[1][0].coord[1])
+                trace = trace_solution(maze, (window[1][0].coord[0], window[1][0].coord[1]), (next_x, next_y))
+                if trace:
+                    feeler_cell.type = "Trace"
+                    caller_cell.type = "Trace"
+                    return True
+            case "Right":
+                next_x = window[2][1].coord[0] - (window[1][1].coord[0] - window[2][1].coord[0])
+                next_y = window[2][1].coord[1] - (window[1][1].coord[1] - window[2][1].coord[1])
+                trace = trace_solution(maze, (window[2][1].coord[0], window[2][1].coord[1]), (next_x, next_y))
+                if trace:
+                    feeler_cell.type = "Trace"
+                    caller_cell.type = "Trace"
+                    return True
+            case "Left":
+                next_x = window[0][1].coord[0] - (window[1][1].coord[0] - window[0][1].coord[0])
+                next_y = window[0][1].coord[1] - (window[1][1].coord[1] - window[0][1].coord[1])
+                trace = trace_solution(maze, (window[0][1].coord[0], window[0][1].coord[1]), (next_x, next_y))
+                if trace:
+                    feeler_cell.type = "Trace"
+                    caller_cell.type = "Trace"
+                    return True
+
+    return False
+
+
+def render_maze(maze, base_path):
+    """ Given a maze_state, it will render the maze and save an image with the image settings of the maze.
+    Args:
+        maze: The state of the maze to be rendered.
+        base_bath: The base file path to the location the file should be saved. (This should have no trailing slash)
+    """
+
+    width = len(maze)
+    height = len(maze[0])
+
+    wall_width = 3
+    hall_width = 15
 
     offset = 0
-    maze = generate(width, height)
-
-    # Based off of quickstart code from pygame.org
     pygame.init()
     screen = pygame.display.set_mode(((width-1) / 2 * (hall_width + wall_width) + wall_width + offset * 2, (height-1) / 2 * (hall_width + wall_width) + wall_width + offset * 2))
-    #surface = pygame.display.get_surface()
     clock = pygame.time.Clock()
-    running = True
+    running = False
 
-    screen.fill(pygame.Color(5, 5, 5))
+    screen.fill(pygame.Color(255, 255, 255))
     pygame.display.flip()
 
     rect_width = wall_width
@@ -624,18 +708,16 @@ if __name__ == "__main__":
                 rect_width = hall_width
 
             if maze[x][y].type == "Wall":
-                intensity = int(maze[x][y].wall_ref.id % 2) * 200
-                screen.fill(pygame.Color(0, 30, 30), pygame.Rect(x_, y_, rect_width, rect_height))
-            else:
-                intensity = min(int((((maze[x][y].path_length % 300) / 300) * 255)), 255)
-                # int((y/height)*50), int((x/width)*150)
-                #screen.fill(pygame.Color(int(intensity * 0.8), intensity, intensity), pygame.Rect(x_, y_, rect_width, rect_height))
+                screen.fill(pygame.Color(0, 0, 0), pygame.Rect(x_, y_, rect_width, rect_height))
+            if maze[x][y].type == "Trace":
+                screen.fill(pygame.Color(255, 100, 100), pygame.Rect(x_, y_, rect_width, rect_height))
+
             x_ += rect_width
         x_ = offset
         y_ += rect_height
     
     pygame.display.flip()
-    pygame.image.save(screen, "images/maze.png")
+    pygame.image.save(screen, f"{base_path}/maze MPI:{MINIMUM_PATH_LENGTH} PROB:{PROBABILITIES}.png")
 
     while running == True:
 
@@ -645,6 +727,14 @@ if __name__ == "__main__":
     
         clock.tick(60)
 
-    pygame.quit()
+    #pygame.quit()
 
+if __name__ == "__main__":
+
+    process_flags()
+
+    for i in range(100):
+        maze = generate(100, 100, False)
+        trace_solution(maze)
+        render_maze(maze, "backgrounds/test")
         
