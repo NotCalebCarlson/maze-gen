@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+build-zig/
+compile_commands.json
+imgui.ini
+*.webm
+*.png
+*.txt

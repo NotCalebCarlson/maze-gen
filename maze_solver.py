@@ -1,20 +1,24 @@
 from flags import flag, process_flags, program_flags
 import random
+import render
 import pygame
 
-MINIMUM_PATH_LENGTH = 100
+MINIMUM_PATH_LENGTH = 20
 ALLOW_ORPHANS = False
 
 PROBABILITIES = [
     ("Forward", 10),
-    ("Left", 2),
+    ("Left", 1),
     ("Right", 1),
     ("Tee Right", 1),
     ("Tee Left", 1),
     ("Tee", 1),
     ("Cross", 1),
-    ("Dead", 1)
+    ("Dead", 0.1)
 ]
+
+# Do not touch this, this object will be populated later
+EXAMPLE_MAZE = None
 
 class MazeCell:
     """ A class representing a single cell in the maze.
@@ -107,16 +111,24 @@ def create_choice_priorities():
     return priority_list
 
 
-def print_maze(maze):
-    """Prints a string representation of a maze to the console.
+def maze_to_string(maze):
+    """Converts a maze into a string
+    Args:
+        maze: The maze to convert
+    Returns:
+        A string representation of the maze
     """
     width = len(maze)
     height = len(maze[0])
 
+    string = ""
+
     for y in range(height):
         for x in range(width):
-            print(maze[x][y], end = " ")
-        print("")
+            string += str(maze[x][y])
+        string += "\n"
+    
+    return string
 
 
 def get_window(x, y, maze_state):
@@ -146,6 +158,31 @@ def rotate_window(window, rotation_count):
     return rotate_window(new_window, rotation_count - 1)
 
 
+def _can_merge_edges(edges):
+    """Returns True if merging the given wall pairs creates no self-merges or master-wall merges."""
+    parent = {}
+    master = {}
+
+    def find(w):
+        wid = w.id
+        if wid not in parent:
+            parent[wid] = wid
+            master[wid] = w.is_master
+        while parent[wid] != wid:
+            parent[wid] = parent[parent[wid]]
+            wid = parent[wid]
+        return wid
+
+    for w1, w2 in edges:
+        r1 = find(w1)
+        r2 = find(w2)
+        if r1 == r2 or (master[r1] and master[r2]):
+            return False
+        parent[r2] = r1
+        master[r1] = master[r1] or master[r2]
+    return True
+
+
 def can_go_forward(window):
     """ Returns True if the growing hallway can go forwards
     Args:
@@ -157,17 +194,13 @@ def can_go_forward(window):
     if window[1][0].type == "Wall":
         return False
 
-    if window[2][1].type != "Wall" and \
-        ((window[2][2].wall_ref == window[2][0].wall_ref) or \
-        (window[2][2].wall_ref.is_master + window[2][0].wall_ref.is_master == 2)):
-        return False
+    edges = []
+    if window[2][1].type != "Wall":
+        edges.append((window[2][0].wall_ref, window[2][2].wall_ref))
+    if window[0][1].type != "Wall":
+        edges.append((window[0][0].wall_ref, window[0][2].wall_ref))
 
-    if window[0][1].type != "Wall" and \
-        ((window[0][2].wall_ref == window[0][0].wall_ref) or \
-        (window[0][2].wall_ref.is_master + window[0][0].wall_ref.is_master == 2)):
-        return False
-    
-    return True
+    return _can_merge_edges(edges)
 
 
 def can_go_right(window):
@@ -302,26 +335,15 @@ def can_go_dead(window):
         True or False if the specified action is possible.
     """
 
-    if window[0][1].type != "Wall" and \
-        ((window[0][0].wall_ref == window[0][2].wall_ref) or \
-        (window[0][0].wall_ref.is_master + window[0][2].wall_ref.is_master == 2)):
-        return False
+    edges = []
+    if window[2][1].type != "Wall":
+        edges.append((window[2][0].wall_ref, window[2][2].wall_ref))
+    if window[0][1].type != "Wall":
+        edges.append((window[0][0].wall_ref, window[0][2].wall_ref))
+    if window[1][0].type != "Wall":
+        edges.append((window[0][0].wall_ref, window[2][0].wall_ref))
 
-    if window[1][0].type != "Wall" and \
-        ((window[0][0].wall_ref == window[2][0].wall_ref) or \
-        (window[0][0].wall_ref.is_master + window[2][0].wall_ref.is_master == 2)):
-        return False
-
-    if window[2][1].type != "Wall" and \
-        ((window[2][0].wall_ref == window[2][2].wall_ref) or \
-        (window[2][0].wall_ref.is_master + window[2][2].wall_ref.is_master == 2)):
-        return False
-
-    if (window[0][1].type != "Wall" or window[1][0].type != "Wall" or window[2][1].type != "Wall") and (window[0][2].wall_ref == window[2][2].wall_ref or \
-        window[0][2].wall_ref.is_master + window[2][2].wall_ref.is_master + window[0][0].wall_ref.is_master + window[2][0].wall_ref.is_master >= 2):
-        return False
-    
-    return True
+    return _can_merge_edges(edges)
 
 def get_rotation(center, edge):
     """ Returns the number of clockwise rotations needed to point the edge 'up' from the center.
@@ -344,18 +366,46 @@ def get_rotation(center, edge):
         return 0
     raise Exception("Unable to determine required rotation of edge")
 
-@flag("-g", [int, int])
-def generate(width, height, should_print = True):
-    """
-    This callback function will generate a maze with a specified width and height.
+@flag("-g", [int, int, str])
+def generate(
+    width,
+    height,
+    filename,
+    should_print = True,
+    animate = False,
+    should_save_image = False,
+    video_path = None,
+    wall_width = 1,
+    hall_width = 1,
+    offset = 0,
+    fullscreen = True,
+    fps = 60,
+    color_halls_by_length = False,
+    length_color_scale = 1.5,
+):
+    """This callback function will generate a maze with a specified width and height.
     The minimum width is 3 and the minimum height is 5.
     Even dimensions will be shifted up one.
-
     Args:
         width: The width of the maze.
         height: The height of the maze.
-        should_print: Wether or not the maze should be printed to console. (Always true when running program from command line)
+        filename: Optional file path to save the text maze to.
+        should_print: Whether or not the maze should be printed to console.
+        animate: Whether to render live animation via Renderer.
+        should_save_image: Whether to save a PNG snapshot when rendering finishes.
+        video_path: Optional .webm file path (or True for an auto-named file in images2/).
+        wall_width: Pixel width/height of wall cells in the renderer.
+        hall_width: Pixel width/height of hallway cells in the renderer.
+        offset: Pixel margin around the rendered maze.
+        fullscreen: Whether the renderer window starts in fullscreen mode.
+        fps: Frame rate for video recording.
+        color_halls_by_length: Whether hallway brightness scales with cell path_length.
+        length_color_scale: Multiplier applied to path_length when coloring hallways.
     """
+
+    if width < 3 or height < 5:
+        print("Error! Minimum maze size is 3x5!")
+        return None
 
     width = max(3, width - ((width % 2) - 1))
     height = max(5, height - ((height % 2) - 1))
@@ -395,7 +445,34 @@ def generate(width, height, should_print = True):
     growing_halls = [(1, 1, 3), (width - 2, height - 2, 1)]
     encased_cells = []
 
+    resolved_video_path = f"images2/{random.randint(0,100000)}.webm" if video_path is True else video_path
+    should_render = animate or bool(resolved_video_path)
+    if should_render:
+        renderer = render.Renderer(
+            maze_state,
+            wall_width=wall_width,
+            hall_width=hall_width,
+            offset=offset,
+            fullscreen=fullscreen,
+            video_path=resolved_video_path,
+            fps=fps,
+            color_halls_by_length=color_halls_by_length,
+            length_color_scale=length_color_scale,
+        )
+
+    stepper = 0
+    stepper_target = 2
     while len(growing_halls) > 0:
+
+        if should_render and stepper == stepper_target:
+            result = renderer.draw_dirty(maze_state)
+            stepper = 0
+            stepper_target = len(growing_halls) * 10
+            if not result:
+                return maze_state
+
+        stepper += 1
+
         window_coordinates = growing_halls.pop(0)
         window = get_window(window_coordinates[0], window_coordinates[1], maze_state)
         window = rotate_window(window, window_coordinates[2])
@@ -405,6 +482,9 @@ def generate(width, height, should_print = True):
         else:
             if window[1][1].type not in ["Start", "End"]:
                 window[1][1].type = "Hall"
+
+        if should_render:
+            renderer.mark_window(window)
 
         priorities = create_choice_priorities()
 
@@ -584,34 +664,110 @@ def generate(width, height, should_print = True):
                     raise Exception("No matching continuation was found.")
 
     if ALLOW_ORPHANS == False:
-        master_walls = [
-            maze_state[0][1].wall_ref.id,
-            maze_state[0][0].wall_ref.id
+        orphans = [
+            (x * 2 + 2, y * 2 + 2)
+            for x in range((len(maze_state) - 3) // 2)
+            for y in range((len(maze_state[0]) - 3) // 2)
+            if not maze_state[x * 2 + 2][y * 2 + 2].wall_ref.is_master
         ]
 
-        for x in [x*2 + 2 for x in range((len(maze_state) - 3) // 2)]:
-            for y in  [y*2 + 2 for y in range((len(maze_state[0]) - 3) // 2)]:
-
+        while orphans:
+            next_orphans = []
+            made_progress = False
+            for x, y in orphans:
                 cell = maze_state[x][y]
-                if cell.wall_ref.id not in master_walls:
-                    options = [
-                        (maze_state[x + 1][y], maze_state[x + 2][y]),
-                        (maze_state[x - 1][y], maze_state[x - 2][y]),
-                        (maze_state[x][y + 1], maze_state[x][y + 2]),
-                        (maze_state[x][y - 1], maze_state[x][y - 2])
-                    ]
-                    options = [option for option in options if option[1].wall_ref in master_walls]
-                    connector = random.choice(options)
-                    connector[0].type = "Wall"
-                    if connector[0].wall_ref == None:
-                        connector[0].wall_ref = MazeWall(connector[0].coord)
-                    connector[0].wall_ref.merge(connector[1].wall_ref, maze_state)
-                    cell.wall_ref.merge(connector[0].wall_ref, maze_state)
+                if cell.wall_ref.is_master:
+                    continue
+                options = [
+                    (maze_state[x + 1][y], maze_state[x + 2][y]),
+                    (maze_state[x - 1][y], maze_state[x - 2][y]),
+                    (maze_state[x][y + 1], maze_state[x][y + 2]),
+                    (maze_state[x][y - 1], maze_state[x][y - 2]),
+                ]
+                options = [option for option in options if option[1].wall_ref.is_master]
+                if not options:
+                    next_orphans.append((x, y))
+                    continue
+
+                connector = random.choice(options)
+                connector[0].type = "Wall"
+                if should_render:
+                    renderer.mark_cell(*connector[0].coord)
+                if connector[0].wall_ref is None:
+                    connector[0].wall_ref = MazeWall(connector[0].coord)
+                connector[0].wall_ref.merge(connector[1].wall_ref, maze_state)
+                cell.wall_ref.merge(connector[0].wall_ref, maze_state)
+                made_progress = True
+
+            if not made_progress:
+                break
+            orphans = next_orphans
+
+    if should_render:
+        renderer.draw_dirty(maze_state)
+        renderer.stop_recording()
+
+    if should_save_image and should_render:
+        renderer.save_image(f"images2/{random.randint(0,100000)}.png")
 
     if should_print:    
-        print_maze(maze_state)
-
+        print(maze_to_string(maze_state))
+    if filename:
+        with open(filename, 'w') as file:
+            file.write(maze_to_string(maze_state))
     return maze_state
+    
+
+def load_maze(filepath):
+    """ Given a path to a maze file, it will convert the file into a basic maze.
+    Args:
+        filepath: The path to the maze file
+    Returns:
+        A nested list representing the state of the maze file
+    """
+
+    string_rows = []
+    with open(filepath, 'r') as file:
+        for row in file:
+            string_rows.append(row.strip("\n"))
+    
+    rows = len(string_rows)
+    columns = len(string_rows[0])
+
+    maze_state = [[MazeCell((x, y)) for y in range(rows)] for x in range(columns)]
+
+    for column in maze_state:
+        for cell in column:
+            x, y = cell.coord
+            match string_rows[y][x]:
+                case "#":
+                    cell.type = "Wall"
+                case " ":
+                    cell.type = "Hall"
+                case "S":
+                    cell.type = "Start"
+                case "E":
+                    cell.type = "End"
+                case _:
+                    raise Exception(f"Unknown maze_cell type '{string_rows[y][x]}'")
+    
+    return maze_state
+
+@flag('-s', [str])
+def solve(filepath):
+    """ Given a path to a maze-file, it will attempt to find a valid solution to the maze file, printing the solution to the console.
+    Args:
+        filepath: The path to the maze file
+    Returns:
+        The solved maze (inapplicable for console use)
+    """
+
+    maze_state = load_maze(filepath)
+    if trace_solution(maze_state):
+        print("Success! The path is as follows:")
+        print(maze_to_string(maze_state), end ="")
+    else:
+        print("Error! Solver could find no solution to maze!")
 
 def trace_solution(maze, caller = (0, 1), feeler = (1, 1)):
     """ Given a maze, this function will trace a valid solution through the maze using a recursive backtrace algorithm.
@@ -623,7 +779,6 @@ def trace_solution(maze, caller = (0, 1), feeler = (1, 1)):
 
     if feeler_cell.type == "End":
         caller_cell.type = "Trace"
-        feeler_cell.type = "Trace"
         return True
 
     rotation = get_rotation(caller, feeler)
@@ -631,110 +786,52 @@ def trace_solution(maze, caller = (0, 1), feeler = (1, 1)):
     window = rotate_window(window, rotation)
 
     continuations = []
-    if window[0][1].type == "Hall":
+    if window[0][1].type == "Hall" or window[0][1].type == "End":
         continuations.append("Left")
-    if window[1][0].type == "Hall":
+    if window[1][0].type == "Hall" or window[1][0].type == "End":
         continuations.append("Forward")
-    if window[2][1].type == "Hall":
+    if window[2][1].type == "Hall" or window[2][1].type == "End":
         continuations.append("Right")
 
-    for continuation in continuations:
-        match continuation:
-            case "Forward":
-                next_x = window[1][0].coord[0] - (window[1][1].coord[0] - window[1][0].coord[0])
-                next_y = window[1][0].coord[1] - (window[1][1].coord[1] - window[1][0].coord[1])
-                trace = trace_solution(maze, (window[1][0].coord[0], window[1][0].coord[1]), (next_x, next_y))
-                if trace:
-                    feeler_cell.type = "Trace"
-                    caller_cell.type = "Trace"
-                    return True
-            case "Right":
-                next_x = window[2][1].coord[0] - (window[1][1].coord[0] - window[2][1].coord[0])
-                next_y = window[2][1].coord[1] - (window[1][1].coord[1] - window[2][1].coord[1])
-                trace = trace_solution(maze, (window[2][1].coord[0], window[2][1].coord[1]), (next_x, next_y))
-                if trace:
-                    feeler_cell.type = "Trace"
-                    caller_cell.type = "Trace"
-                    return True
-            case "Left":
-                next_x = window[0][1].coord[0] - (window[1][1].coord[0] - window[0][1].coord[0])
-                next_y = window[0][1].coord[1] - (window[1][1].coord[1] - window[0][1].coord[1])
-                trace = trace_solution(maze, (window[0][1].coord[0], window[0][1].coord[1]), (next_x, next_y))
-                if trace:
-                    feeler_cell.type = "Trace"
-                    caller_cell.type = "Trace"
-                    return True
+    try:
+        for continuation in continuations:
+            match continuation:
+                case "Forward":
+                    trace = trace_solution(maze, feeler, (window[1][0].coord[0], window[1][0].coord[1]))
+                    if trace:
+                        feeler_cell.type = "Trace" if feeler_cell.type != "Start" else "Start"
+                        if caller == (0, 1) or caller_cell.type == "Start":
+                            pass
+                        else:
+                            caller_cell.type = "Trace"
+                        return True
+                case "Right":
+                    trace = trace_solution(maze, feeler, (window[2][1].coord[0], window[2][1].coord[1]))
+                    if trace:
+                        feeler_cell.type = "Trace" if feeler_cell.type != "Start" else "Start"
+                        if caller == (0, 1) or caller_cell.type == "Start":
+                            pass
+                        else:
+                            caller_cell.type = "Trace"
+                        return True
+                case "Left":
+                    trace = trace_solution(maze, feeler, (window[0][1].coord[0], window[0][1].coord[1]))
+                    if trace:
+                        feeler_cell.type = "Trace" if feeler_cell.type != "Start" else "Start"
+                        if caller == (0, 1) or caller_cell.type == "Start":
+                            pass
+                        else:
+                            caller_cell.type = "Trace"
+                        return True
+    except RecursionError:
+        print("Error! Maze too large! Maximum recursion depth exceeded!")
+        return False
 
     return False
 
 
-def render_maze(maze, base_path):
-    """ Given a maze_state, it will render the maze and save an image with the image settings of the maze.
-    Args:
-        maze: The state of the maze to be rendered.
-        base_bath: The base file path to the location the file should be saved. (This should have no trailing slash)
-    """
-
-    width = len(maze)
-    height = len(maze[0])
-
-    wall_width = 3
-    hall_width = 15
-
-    offset = 0
-    pygame.init()
-    screen = pygame.display.set_mode(((width-1) / 2 * (hall_width + wall_width) + wall_width + offset * 2, (height-1) / 2 * (hall_width + wall_width) + wall_width + offset * 2))
-    clock = pygame.time.Clock()
-    running = False
-
-    screen.fill(pygame.Color(255, 255, 255))
-    pygame.display.flip()
-
-    rect_width = wall_width
-    rect_height = wall_width
-
-    x_ = offset
-    y_ = offset
-
-    for y in range(len(maze[0])):
-        if y % 2 == 0:
-            rect_height = wall_width
-        else:
-            rect_height = hall_width
-        for x in range(len(maze)):
-            if x % 2 == 0:
-                rect_width = wall_width
-            else:
-                rect_width = hall_width
-
-            if maze[x][y].type == "Wall":
-                screen.fill(pygame.Color(0, 0, 0), pygame.Rect(x_, y_, rect_width, rect_height))
-            if maze[x][y].type == "Trace":
-                screen.fill(pygame.Color(255, 100, 100), pygame.Rect(x_, y_, rect_width, rect_height))
-
-            x_ += rect_width
-        x_ = offset
-        y_ += rect_height
-    
-    pygame.display.flip()
-    pygame.image.save(screen, f"{base_path}/maze MPI:{MINIMUM_PATH_LENGTH} PROB:{PROBABILITIES}.png")
-
-    while running == True:
-
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-    
-        clock.tick(60)
-
-    #pygame.quit()
-
 if __name__ == "__main__":
 
+    maze = generate(1920*2, 1080*2, None, False, True, True, video_path=f"{random.randint(0, 1000)}recording.webm")
+    pygame.quit()
     process_flags()
-
-    for i in range(100):
-        maze = generate(100, 100, False)
-        trace_solution(maze)
-        render_maze(maze, "backgrounds/test")
-        

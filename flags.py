@@ -25,6 +25,15 @@ def debug(message, end="\n", quiet = False):
         print(f"{'[debug] ' if not quiet else ''}{message}", end=end)
 
 
+@flag("-h", [])
+def help():
+    """ Prints a help message for the program.
+    """
+    print("Usage:\n\n")
+    for key in program_flags.keys():
+        print(f"'{key}' ({program_flags[key][0].__name__}):\n{program_flags[key][0].__doc__}")
+
+
 def process_flags():
     
     arguments = sys.argv
@@ -46,6 +55,7 @@ def process_flags():
 
     if len(callback_arguments) != len(arguments) - 2:
         debug(f"Mismatched input for flag '{flag}'\n\tExpected {len(callback_arguments)} argument(s)\n\tGot {len(arguments) - 2} argument(s)")
+        help()
         return
     
     debug(f"Found {len(callback_arguments)} argument(s):\n\t{'\n\t'.join(arguments[2:])}")
